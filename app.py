@@ -212,8 +212,7 @@ PAGE = """<!doctype html>
     <p>The page you're looking for doesn't exist or may have moved.</p>
     <a href="/">Return to Home</a>
     <p class="notice">
-      This website may process your public IP address, approximate network location,
-      browser, and operating system for visitor analytics.
+      
     </p>
   </main>
 </body>
