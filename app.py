@@ -1,167 +1,88 @@
-import os
-import time
 import ipaddress
+import os
 import threading
 from datetime import datetime, timezone
 
 import requests
-from flask import Flask, request, session, make_response, jsonify
+from flask import Flask, request, make_response, jsonify
 
-# ==================================================
-# DISCORD WEBHOOK
-# ==================================================
-# Paste your NEW Discord webhook URL here.
-# Do not commit a real webhook URL to a public GitHub repository.
+app = Flask(__name__)
+
+# Paste a NEW Discord webhook here. Regenerate the old one if it was shared.
 DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1585094086795329677/8UQwFEJ05hjGDRsmHsZsPGyLNzzbTIQ6xSp4ntyIiWXdZdNilq0s__jT9g3HJZNaSMCd"
 
-# ==================================================
-# APP SETTINGS
-# ==================================================
-app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.urandom(32)
+# Prevent repeated Discord messages from rapid refreshes.
+NOTIFICATION_COOLDOWN_SECONDS = 5
+_last_notification = {}
+_notification_lock = threading.Lock()
 
-# Discord notification protection
-notification_lock = threading.Lock()
-last_notification = 0.0
-retry_after_time = 0.0
-COOLDOWN_SECONDS = 3
-
-http = requests.Session()
-
-# ==================================================
-# 404 PAGE
-# ==================================================
-PAGE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>404 - Page Not Found</title>
-<style>
-*{box-sizing:border-box}
-body{
-    margin:0;min-height:100vh;display:flex;align-items:center;
-    justify-content:center;background:#080811;color:white;
-    font-family:Arial,sans-serif;text-align:center
-}
-.container{padding:30px}
-h1{
-    font-size:clamp(90px,20vw,170px);margin:0;
-    color:#a78bfa;text-shadow:0 0 35px #7045ff66
-}
-h2{font-size:25px}
-p{color:#9999ad}
-.line{width:70px;height:3px;background:#a78bfa;margin:25px auto}
-a{
-    display:inline-block;margin-top:20px;padding:13px 24px;
-    color:white;text-decoration:none;background:#7651db;border-radius:8px
-}
-a:hover{background:#8968ed}
-</style>
-</head>
-<body>
-<div class="container">
-    <h1>404</h1>
-    <div class="line"></div>
-    <h2>Page Not Found</h2>
-    <p>The page you're looking for doesn't exist or has moved.</p>
-    <a href="/">Return to Home</a>
-    <p style="font-size:11px;margin-top:30px">
-        Approximate network location and browser information may be used
-        for visitor analytics.
-    </p>
-</div>
-</body>
-</html>
-"""
-
-# ==================================================
-# VISITOR IP
-# ==================================================
-def validate_public_ip(value):
-    """Return a normalized public IP address, or None."""
-    if not value:
-        return None
-
-    # Header values may contain whitespace or a port.
-    value = value.strip().strip('"')
-
-    # Handle bracketed IPv6 addresses, optionally followed by a port.
-    if value.startswith("[") and "]" in value:
-        value = value[1:value.index("]")]
-    else:
-        # Remove an IPv4 port, but do not split an IPv6 address.
-        if value.count(":") == 1 and "." in value:
-            value = value.rsplit(":", 1)[0]
-
-    try:
-        address = ipaddress.ip_address(value)
-        return str(address) if address.is_global else None
-    except ValueError:
-        return None
+LOCATION_API_TIMEOUT = 8
+DISCORD_TIMEOUT = 8
 
 
 def get_visitor_ip():
     """
-    Render sits behind edge proxies. Prefer Cloudflare's client-IP header.
-    Fall back to the first address in X-Forwarded-For, which Render documents
-    as the original client address for its normal proxy path.
-    These headers are for approximate analytics, not security decisions.
+    Read the public visitor IP forwarded by Render's public proxy.
+    Do not use ipify here: that would return the server's IP.
     """
-    cloudflare_ip = validate_public_ip(
-        request.headers.get("CF-Connecting-IP", "")
-    )
-    if cloudflare_ip:
-        return cloudflare_ip
-
     forwarded_for = request.headers.get("X-Forwarded-For", "")
-    if forwarded_for:
-        first_address = forwarded_for.split(",", 1)[0].strip()
-        forwarded_ip = validate_public_ip(first_address)
-        if forwarded_ip:
-            return forwarded_ip
 
-    # Useful for local testing; on Render this may be an internal proxy IP.
-    return validate_public_ip(request.remote_addr)
+    # Render normally supplies the visitor address in this proxy header.
+    # Use the first address in the list, which represents the originating client.
+    candidates = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+
+    if not candidates:
+        candidates = [request.remote_addr or ""]
+
+    for candidate in candidates:
+        try:
+            address = ipaddress.ip_address(candidate)
+            if address.is_global:
+                return str(address)
+        except ValueError:
+            continue
+
+    return None
 
 
-# ==================================================
-# APPROXIMATE IP LOCATION
-# ==================================================
 def get_location(ip):
-    unavailable = {
-        "city": "Unavailable",
-        "region": "Unavailable",
-        "country": "Unavailable",
-    }
-
     if not ip:
-        return unavailable
+        return {
+            "city": "Unavailable",
+            "region": "Unavailable",
+            "country": "Unavailable",
+        }
 
     try:
-        response = http.get(
+        response = requests.get(
             f"https://ipwho.is/{ip}",
-            timeout=6,
+            timeout=LOCATION_API_TIMEOUT,
+            headers={"User-Agent": "VisitorAnalytics/1.0"},
         )
         response.raise_for_status()
         data = response.json()
 
-        if not data.get("success"):
-            return unavailable
+        if not data.get("success", False):
+            return {
+                "city": "Unavailable",
+                "region": "Unavailable",
+                "country": "Unavailable",
+            }
 
         return {
             "city": data.get("city") or "Unavailable",
             "region": data.get("region") or "Unavailable",
             "country": data.get("country") or "Unavailable",
         }
-    except (requests.RequestException, ValueError, TypeError):
-        return unavailable
+    except (requests.RequestException, ValueError) as exc:
+        print(f"Location lookup failed: {exc}", flush=True)
+        return {
+            "city": "Unavailable",
+            "region": "Unavailable",
+            "country": "Unavailable",
+        }
 
 
-# ==================================================
-# DEVICE INFORMATION
-# ==================================================
 def get_device_info(user_agent):
     ua = (user_agent or "").lower()
 
@@ -169,162 +90,166 @@ def get_device_info(user_agent):
         browser = "Microsoft Edge"
     elif "opr/" in ua or "opera" in ua:
         browser = "Opera"
-    elif "chrome/" in ua and "chromium" not in ua:
-        browser = "Google Chrome"
     elif "firefox/" in ua:
         browser = "Firefox"
-    elif "safari/" in ua:
+    elif "chrome/" in ua and "chromium" not in ua:
+        browser = "Google Chrome"
+    elif "safari/" in ua and "chrome/" not in ua:
         browser = "Safari"
     else:
-        browser = "Other / Unknown"
+        browser = "Unavailable"
 
     if "windows" in ua:
-        system = "Windows"
-    elif "macintosh" in ua or "mac os" in ua:
-        system = "macOS"
+        operating_system = "Windows"
+    elif "mac os" in ua or "macintosh" in ua:
+        operating_system = "macOS"
     elif "android" in ua:
-        system = "Android"
-    elif "iphone" in ua or "ipad" in ua:
-        system = "iOS"
+        operating_system = "Android"
+    elif "iphone" in ua or "ipad" in ua or "ios" in ua:
+        operating_system = "iOS"
     elif "linux" in ua:
-        system = "Linux"
+        operating_system = "Linux"
     else:
-        system = "Other / Unknown"
+        operating_system = "Unavailable"
 
-    return browser, system
+    return browser, operating_system
 
 
-# ==================================================
-# DISCORD NOTIFICATIONS
-# ==================================================
-def send_notification():
-    global last_notification, retry_after_time
+def should_send_notification(ip):
+    key = ip or "unavailable"
+    now = datetime.now(timezone.utc).timestamp()
 
-    # Avoid sending the same visitor another notification in this session.
-    if session.get("visit_notified"):
+    with _notification_lock:
+        previous = _last_notification.get(key, 0)
+        if now - previous < NOTIFICATION_COOLDOWN_SECONDS:
+            return False
+        _last_notification[key] = now
+        return True
+
+
+def send_discord_notification(ip, location, browser, operating_system, page):
+    if not DISCORD_WEBHOOK_URL.startswith("https://discord.com/api/webhooks/"):
+        print("Discord webhook is not configured. Add a new webhook in app.py.", flush=True)
         return
 
-    webhook = DISCORD_WEBHOOK_URL.strip()
-    if (
-        not webhook
-        or webhook == "PASTE_NEW_DISCORD_WEBHOOK_HERE"
-        or "PASTE_" in webhook
-    ):
-        print("Discord webhook is not configured.")
+    if not should_send_notification(ip):
+        print("Notification cooldown active for this visitor.", flush=True)
         return
 
-    with notification_lock:
-        now = time.monotonic()
-
-        if now < retry_after_time:
-            print("Discord cooldown active.")
-            return
-
-        if now - last_notification < COOLDOWN_SECONDS:
-            print("Notification cooldown active.")
-            return
-
-        last_notification = now
-
-    ip = get_visitor_ip()
-    browser, system = get_device_info(
-        request.headers.get("User-Agent", "")
-    )
-    location = get_location(ip)
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     embed = {
-        "title": "New Website Visit",
-        "color": 10181046,
+        "title": "Website Visit",
+        "color": 0x8B5CF6,
         "fields": [
-            {
-                "name": "Visitor IP",
-                "value": ip or "Unavailable",
-                "inline": False,
-            },
-            {
-                "name": "City",
-                "value": location["city"],
-                "inline": True,
-            },
-            {
-                "name": "State / Region",
-                "value": location["region"],
-                "inline": True,
-            },
-            {
-                "name": "Country",
-                "value": location["country"],
-                "inline": True,
-            },
-            {
-                "name": "Browser",
-                "value": browser,
-                "inline": True,
-            },
-            {
-                "name": "Operating System",
-                "value": system,
-                "inline": True,
-            },
-            {
-                "name": "Page",
-                "value": (request.path or "/")[:500],
-                "inline": False,
-            },
-            {
-                "name": "Time",
-                "value": datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M:%S UTC"
-                ),
-                "inline": False,
-            },
+            {"name": "Public IP", "value": ip or "Unavailable", "inline": True},
+            {"name": "City", "value": location["city"], "inline": True},
+            {"name": "State / Region", "value": location["region"], "inline": True},
+            {"name": "Country", "value": location["country"], "inline": True},
+            {"name": "Browser", "value": browser, "inline": True},
+            {"name": "Operating System", "value": operating_system, "inline": True},
+            {"name": "Page", "value": page[:900], "inline": False},
         ],
-        "footer": {
-            "text": "IP-based location is approximate, not a street address."
-        },
+        "footer": {"text": f"Approximate network location • {timestamp}"},
     }
 
     try:
-        response = http.post(
-            webhook,
+        response = requests.post(
+            DISCORD_WEBHOOK_URL,
             json={"embeds": [embed]},
-            timeout=10,
+            timeout=DISCORD_TIMEOUT,
         )
 
-        if response.status_code == 429:
-            try:
-                data = response.json()
-                delay = float(data.get("retry_after", 30))
-            except (ValueError, TypeError):
-                delay = 30.0
-
-            with notification_lock:
-                retry_after_time = time.monotonic() + max(delay, 1.0)
-
-            print(f"Discord rate limited. Retry in about {delay:.1f} seconds.")
-            return
-
-        response.raise_for_status()
-        session["visit_notified"] = True
-        print("Discord notification sent.")
-
-    except requests.RequestException as error:
-        print("Discord notification failed:", error)
+        if response.status_code == 204 or response.ok:
+            print("Discord notification sent.", flush=True)
+        else:
+            print(
+                f"Discord notification failed: HTTP {response.status_code} "
+                f"{response.text[:300]}",
+                flush=True,
+            )
+    except requests.RequestException as exc:
+        print(f"Discord request failed: {exc}", flush=True)
 
 
-# ==================================================
-# ROUTES
-# ==================================================
-@app.route("/healthz", methods=["GET"])
-def health():
-    return jsonify({"status": "online"}), 200
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>404 — Page Not Found</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center;
+      padding: 24px; color: #f5f3ff;
+      font-family: Arial, Helvetica, sans-serif;
+      background:
+        radial-gradient(circle at 50% 35%, rgba(126, 34, 206, .28), transparent 38%),
+        linear-gradient(145deg, #090714, #17102b 55%, #080711);
+    }
+    main { width: min(100%, 620px); text-align: center; }
+    .code {
+      margin: 0; font-size: clamp(90px, 23vw, 170px); line-height: .95;
+      font-weight: 900; letter-spacing: -10px; color: #c4a5fd;
+      text-shadow: 0 0 35px rgba(168, 85, 247, .35);
+    }
+    h1 { margin: 24px 0 10px; font-size: clamp(24px, 5vw, 34px); }
+    p { color: #b9b2ca; line-height: 1.6; }
+    a {
+      display: inline-block; margin-top: 18px; padding: 13px 22px;
+      border-radius: 10px; color: white; text-decoration: none;
+      background: #7c3aed; font-weight: 700;
+    }
+    a:hover { background: #6d28d9; }
+    .notice { margin: 32px auto 0; max-width: 490px; font-size: 12px; color: #91899f; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="code">404</p>
+    <h1>Page not found</h1>
+    <p>The page you're looking for doesn't exist or may have moved.</p>
+    <a href="/">Return to Home</a>
+    <p class="notice">
+      This website may process your public IP address, approximate network location,
+      browser, and operating system for visitor analytics.
+    </p>
+  </main>
+</body>
+</html>
+"""
+
+
+@app.get("/healthz")
+def healthz():
+    return jsonify({"status": "ok"}), 200
 
 
 @app.route("/", defaults={"path": ""}, methods=["GET", "HEAD"])
 @app.route("/<path:path>", methods=["GET", "HEAD"])
 def not_found(path):
+    # Do not send notifications for HEAD requests made by automated checks.
     if request.method == "GET":
-        send_notification()
+        ip = get_visitor_ip()
+        location = get_location(ip)
+        browser, operating_system = get_device_info(request.headers.get("User-Agent", ""))
+        page = request.path
+
+        print(
+            f"Visit: ip={ip or 'Unavailable'} "
+            f"city={location['city']} region={location['region']} "
+            f"country={location['country']}",
+            flush=True,
+        )
+
+        send_discord_notification(
+            ip,
+            location,
+            browser,
+            operating_system,
+            page,
+        )
 
     response = make_response(PAGE, 404)
     response.headers["Content-Type"] = "text/html; charset=utf-8"
@@ -332,12 +257,5 @@ def not_found(path):
     return response
 
 
-# ==================================================
-# LOCAL START
-# ==================================================
 if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", "5000")),
-        debug=False,
-    )
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
