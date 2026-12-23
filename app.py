@@ -22,7 +22,7 @@ app.secret_key = os.urandom(32)
 
 lock = threading.Lock()
 last_notification = 0
-COOLDOWN = 0.2
+COOLDOWN = 4
 
 # ==========================================
 # 404 PAGE
