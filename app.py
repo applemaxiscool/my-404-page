@@ -146,9 +146,11 @@ def send_notification():
             timeout=10
         )
 
-        if response.status_code == 429:
-    print("DISCORD RATE LIMIT DETAILS:", response.text)
-    return
+                if response.status_code == 429:
+            print("DISCORD RATE LIMIT DETAILS:", response.text)
+            return
+
+        response.raise_for_status()
 
         response.raise_for_status()
 
