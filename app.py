@@ -7,109 +7,70 @@ from datetime import datetime, timezone
 import requests
 from flask import Flask, request, session, make_response, jsonify
 
-# ==================================================
-# DISCORD WEBHOOK - ADD YOUR URL HERE
-# ==================================================
+# ==========================================
+# DISCORD WEBHOOK
+# ==========================================
 
 DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1585094086795329677/8UQwFEJ05hjGDRsmHsZsPGyLNzzbTIQ6xSp4ntyIiWXdZdNilq0s__jT9g3HJZNaSMCd"
 
-# ==================================================
-# WEBSITE SETTINGS
-# ==================================================
+# ==========================================
+# SETTINGS
+# ==========================================
 
 app = Flask(__name__)
 app.secret_key = os.urandom(32)
 
-notification_lock = threading.Lock()
+lock = threading.Lock()
 last_notification = 0
-NOTIFICATION_COOLDOWN = 0.3
+COOLDOWN = 0.2
 
-# ==================================================
+# ==========================================
 # 404 PAGE
-# ==================================================
+# ==========================================
 
 PAGE = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>404 - Page Not Found</title>
-
 <style>
-* {
-    box-sizing: border-box;
+*{box-sizing:border-box}
+body{
+margin:0;min-height:100vh;display:flex;align-items:center;
+justify-content:center;background:#080811;color:white;
+font-family:Arial,sans-serif;text-align:center
 }
-
-body {
-    margin: 0;
-    min-height: 100vh;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: #080811;
-    color: white;
-    font-family: Arial, sans-serif;
-    text-align: center;
-}
-
-.container {
-    padding: 30px;
-}
-
-h1 {
-    font-size: clamp(90px, 20vw, 170px);
-    margin: 0;
-    color: #a78bfa;
-    text-shadow: 0 0 35px #7045ff66;
-}
-
-h2 {
-    font-size: 25px;
-}
-
-p {
-    color: #9999ad;
-}
-
-.line {
-    width: 70px;
-    height: 3px;
-    background: #a78bfa;
-    margin: 25px auto;
-}
-
-a {
-    display: inline-block;
-    margin-top: 20px;
-    padding: 13px 24px;
-    color: white;
-    text-decoration: none;
-    background: #7651db;
-    border-radius: 8px;
-}
-
-a:hover {
-    background: #916dff;
-}
+.container{padding:30px}
+h1{font-size:clamp(90px,20vw,170px);margin:0;
+color:#a78bfa;text-shadow:0 0 35px #7045ff66}
+h2{font-size:25px}
+p{color:#9999ad}
+.line{width:70px;height:3px;background:#a78bfa;margin:25px auto}
+a{display:inline-block;margin-top:20px;padding:13px 24px;
+color:white;text-decoration:none;background:#7651db;border-radius:8px}
 </style>
 </head>
-
 <body>
 <div class="container">
-    <h1>404</h1>
-    <div class="line"></div>
-    <h2>Page Not Found</h2>
-    <p>The page you're looking for doesn't exist or has moved.</p>
-    <a href="/">Return to Home</a>
+<h1>404</h1>
+<div class="line"></div>
+<h2>Page Not Found</h2>
+<p>The page you're looking for doesn't exist or has moved.</p>
+<a href="/">Return to Home</a>
+<p style="font-size:11px;margin-top:35px">
+This site uses approximate network location and browser information
+for visitor analytics.
+</p>
 </div>
 </body>
 </html>
 """
 
-# ==================================================
-# DEVICE DETECTION
-# ==================================================
+# ==========================================
+# DEVICE INFORMATION
+# ==========================================
 
 def get_device_info(user_agent):
     ua = user_agent.lower()
@@ -140,9 +101,44 @@ def get_device_info(user_agent):
 
     return browser, system
 
-# ==================================================
-# DISCORD NOTIFICATIONS
-# ==================================================
+
+# ==========================================
+# APPROXIMATE LOCATION
+# ==========================================
+
+def get_location(ip_address):
+    try:
+        response = requests.get(
+            "https://ipwho.is/" + ip_address,
+            timeout=5
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if not data.get("success"):
+            return {
+                "city": "Unavailable",
+                "region": "Unavailable",
+                "country": "Unavailable"
+            }
+
+        return {
+            "city": data.get("city") or "Unavailable",
+            "region": data.get("region") or "Unavailable",
+            "country": data.get("country") or "Unavailable"
+        }
+
+    except (requests.RequestException, ValueError):
+        return {
+            "city": "Unavailable",
+            "region": "Unavailable",
+            "country": "Unavailable"
+        }
+
+
+# ==========================================
+# DISCORD NOTIFICATION
+# ==========================================
 
 def send_notification():
     global last_notification
@@ -150,36 +146,53 @@ def send_notification():
     if session.get("visit_notified"):
         return
 
-    if request.path.lower() in ("/favicon.ico", "/robots.txt"):
-        return
-
     webhook = DISCORD_WEBHOOK_URL.strip()
 
     if not webhook or webhook == "PASTE_YOUR_DISCORD_WEBHOOK_HERE":
-        print("ERROR: Add your Discord webhook URL at the top.")
+        print("Discord webhook is not configured.")
         return
 
-    with notification_lock:
+    with lock:
         now = time.monotonic()
 
-        if now - last_notification < NOTIFICATION_COOLDOWN:
+        if now - last_notification < COOLDOWN:
             return
 
         last_notification = now
+
+    # Only use the direct peer address.
+    # Do not trust arbitrary X-Forwarded-For headers.
+    ip_address = request.remote_addr or "Unavailable"
 
     browser, system = get_device_info(
         request.headers.get("User-Agent", "")
     )
 
+    location = get_location(ip_address)
+
     embed = {
         "title": "New Website Visit",
-        "description": "Someone visited your 404 page.",
         "color": 10181046,
         "fields": [
             {
-                "name": "Page",
-                "value": request.path[:500],
-                "inline": False
+                "name": "IP Address",
+                "value": ip_address,
+                "inline": True
+            },
+            {
+                "name": "City",
+                "value": location["city"],
+                "inline": True
+            },
+            {
+                "name": "State / Region",
+                "value": location["region"],
+                "inline": True
+            },
+            {
+                "name": "Country",
+                "value": location["country"],
+                "inline": True
             },
             {
                 "name": "Browser",
@@ -192,6 +205,11 @@ def send_notification():
                 "inline": True
             },
             {
+                "name": "Page",
+                "value": request.path[:500],
+                "inline": False
+            },
+            {
                 "name": "Time",
                 "value": datetime.now(timezone.utc).strftime(
                     "%Y-%m-%d %H:%M:%S UTC"
@@ -200,7 +218,7 @@ def send_notification():
             }
         ],
         "footer": {
-            "text": "Website Visitor Notification"
+            "text": "Approximate IP location — not a street address"
         }
     }
 
@@ -212,45 +230,41 @@ def send_notification():
         )
 
         if response.status_code == 429:
-            print("Discord rate limit reached. Notification skipped.")
+            print("Discord rate limited this notification.")
             return
 
         response.raise_for_status()
-
         session["visit_notified"] = True
-        print("Discord notification sent successfully.")
+        print("Discord notification sent.")
 
     except requests.RequestException as error:
-        print("Discord notification failed:", error)
+        print("Discord error:", error)
 
-# ==================================================
-# WEBSITE ROUTES
-# ==================================================
+
+# ==========================================
+# ROUTES
+# ==========================================
 
 @app.route("/healthz")
-def health_check():
-    return jsonify({
-        "status": "online"
-    }), 200
+def health():
+    return jsonify({"status": "online"}), 200
 
 
 @app.route("/", defaults={"path": ""}, methods=["GET", "HEAD"])
 @app.route("/<path:path>", methods=["GET", "HEAD"])
 def not_found(path):
-
     if request.method == "GET":
         send_notification()
 
     response = make_response(PAGE, 404)
     response.headers["Content-Type"] = "text/html; charset=utf-8"
     response.headers["Cache-Control"] = "no-store"
-
     return response
 
 
-# ==================================================
-# LOCAL SERVER
-# ==================================================
+# ==========================================
+# START SERVER
+# ==========================================
 
 if __name__ == "__main__":
     app.run(
