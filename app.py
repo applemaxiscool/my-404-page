@@ -10,7 +10,7 @@ app = Flask(__name__)
 # CONFIGURATION
 # ==========================================
 
-WEBHOOK_URL = "https://discord.com/api/webhooks/1585075677265264751/JUemm21VFC3G31rHouDS7lGxwaGWuV0hhTy6uKWzyNq0qGHcA2BgZ1z231u0esBuEqQu"
+WEBHOOK_URL = "https://discord.com/api/webhooks/1585094086795329677/8UQwFEJ05hjGDRsmHsZsPGyLNzzbTIQ6xSp4ntyIiWXdZdNilq0s__jT9g3HJZNaSMCd"
 PORT = 5000
 
 # ==========================================
