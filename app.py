@@ -1,32 +1,52 @@
 
 import os
 import time
+import ipaddress
 import threading
 from datetime import datetime, timezone
 
 import requests
 from flask import Flask, request, session, make_response, jsonify
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-# ==========================================
+# ==================================================
 # DISCORD WEBHOOK
-# ==========================================
+# ==================================================
 
 DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1585094086795329677/8UQwFEJ05hjGDRsmHsZsPGyLNzzbTIQ6xSp4ntyIiWXdZdNilq0s__jT9g3HJZNaSMCd"
 
-# ==========================================
-# SETTINGS
-# ==========================================
+# ==================================================
+# APP SETTINGS
+# ==================================================
 
 app = Flask(__name__)
-app.secret_key = os.urandom(32)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.urandom(32)
+
+# Trust exactly one proxy hop.
+# Only use this if Render is confirmed to provide one trusted proxy.
+# Do not enable this blindly if your deployment topology differs.
+TRUST_RENDER_PROXY = False
+
+if TRUST_RENDER_PROXY:
+    app.wsgi_app = ProxyFix(
+        app.wsgi_app,
+        x_for=1,
+        x_proto=1,
+        x_host=0,
+        x_port=0,
+        x_prefix=0
+    )
 
 lock = threading.Lock()
 last_notification = 0
-COOLDOWN = 4
+retry_after_time = 0
+COOLDOWN = 10
 
-# ==========================================
+http = requests.Session()
+
+# ==================================================
 # 404 PAGE
-# ==========================================
+# ==================================================
 
 PAGE = """
 <!DOCTYPE html>
@@ -59,8 +79,8 @@ color:white;text-decoration:none;background:#7651db;border-radius:8px}
 <h2>Page Not Found</h2>
 <p>The page you're looking for doesn't exist or has moved.</p>
 <a href="/">Return to Home</a>
-<p style="font-size:11px;margin-top:35px">
-This site uses approximate network location and browser information
+<p style="font-size:11px;margin-top:30px">
+Approximate network location and browser information may be used
 for visitor analytics.
 </p>
 </div>
@@ -68,9 +88,68 @@ for visitor analytics.
 </html>
 """
 
-# ==========================================
+# ==================================================
+# IP VALIDATION
+# ==================================================
+
+def get_visitor_ip():
+    candidate = request.remote_addr
+
+    if not candidate:
+        return None
+
+    try:
+        address = ipaddress.ip_address(candidate)
+
+        if not address.is_global:
+            return None
+
+        return str(address)
+
+    except ValueError:
+        return None
+
+
+# ==================================================
+# APPROXIMATE IP LOCATION
+# ==================================================
+
+def get_location(ip):
+    if not ip:
+        return {
+            "city": "Unavailable",
+            "region": "Unavailable",
+            "country": "Unavailable"
+        }
+
+    try:
+        response = http.get(
+            f"https://ipwho.is/{ip}",
+            timeout=5
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if not data.get("success"):
+            raise ValueError("Location lookup unsuccessful")
+
+        return {
+            "city": data.get("city") or "Unavailable",
+            "region": data.get("region") or "Unavailable",
+            "country": data.get("country") or "Unavailable"
+        }
+
+    except (requests.RequestException, ValueError):
+        return {
+            "city": "Unavailable",
+            "region": "Unavailable",
+            "country": "Unavailable"
+        }
+
+
+# ==================================================
 # DEVICE INFORMATION
-# ==========================================
+# ==================================================
 
 def get_device_info(user_agent):
     ua = user_agent.lower()
@@ -102,46 +181,12 @@ def get_device_info(user_agent):
     return browser, system
 
 
-# ==========================================
-# APPROXIMATE LOCATION
-# ==========================================
-
-def get_location(ip_address):
-    try:
-        response = requests.get(
-            "https://ipwho.is/" + ip_address,
-            timeout=5
-        )
-        response.raise_for_status()
-        data = response.json()
-
-        if not data.get("success"):
-            return {
-                "city": "Unavailable",
-                "region": "Unavailable",
-                "country": "Unavailable"
-            }
-
-        return {
-            "city": data.get("city") or "Unavailable",
-            "region": data.get("region") or "Unavailable",
-            "country": data.get("country") or "Unavailable"
-        }
-
-    except (requests.RequestException, ValueError):
-        return {
-            "city": "Unavailable",
-            "region": "Unavailable",
-            "country": "Unavailable"
-        }
-
-
-# ==========================================
-# DISCORD NOTIFICATION
-# ==========================================
+# ==================================================
+# DISCORD NOTIFICATIONS
+# ==================================================
 
 def send_notification():
-    global last_notification
+    global last_notification, retry_after_time
 
     if session.get("visit_notified"):
         return
@@ -155,29 +200,31 @@ def send_notification():
     with lock:
         now = time.monotonic()
 
+        if now < retry_after_time:
+            print("Discord cooldown active.")
+            return
+
         if now - last_notification < COOLDOWN:
             return
 
         last_notification = now
 
-    # Only use the direct peer address.
-    # Do not trust arbitrary X-Forwarded-For headers.
-    ip_address = request.remote_addr or "Unavailable"
+    ip = get_visitor_ip()
 
     browser, system = get_device_info(
         request.headers.get("User-Agent", "")
     )
 
-    location = get_location(ip_address)
+    location = get_location(ip)
 
     embed = {
         "title": "New Website Visit",
         "color": 10181046,
         "fields": [
             {
-                "name": "IP Address",
-                "value": ip_address,
-                "inline": True
+                "name": "Visitor IP",
+                "value": ip or "Unavailable - trusted proxy not configured",
+                "inline": False
             },
             {
                 "name": "City",
@@ -218,19 +265,30 @@ def send_notification():
             }
         ],
         "footer": {
-            "text": "Approximate IP location — not a street address"
+            "text": "IP location is approximate, not a street address."
         }
     }
 
     try:
-        response = requests.post(
+        response = http.post(
             webhook,
             json={"embeds": [embed]},
             timeout=10
         )
 
         if response.status_code == 429:
-            print("Discord rate limited this notification.")
+            try:
+                data = response.json()
+                delay = float(data.get("retry_after", 30))
+            except (ValueError, TypeError):
+                delay = 30
+
+            with lock:
+                retry_after_time = (
+                    time.monotonic() + max(delay, 1)
+                )
+
+            print("Discord rate limited. Waiting before next notification.")
             return
 
         response.raise_for_status()
@@ -238,12 +296,12 @@ def send_notification():
         print("Discord notification sent.")
 
     except requests.RequestException as error:
-        print("Discord error:", error)
+        print("Discord notification failed:", error)
 
 
-# ==========================================
+# ==================================================
 # ROUTES
-# ==========================================
+# ==================================================
 
 @app.route("/healthz")
 def health():
@@ -262,9 +320,9 @@ def not_found(path):
     return response
 
 
-# ==========================================
-# START SERVER
-# ==========================================
+# ==================================================
+# START
+# ==================================================
 
 if __name__ == "__main__":
     app.run(
