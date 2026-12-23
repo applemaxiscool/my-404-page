@@ -9,7 +9,7 @@ from flask import Flask, request, make_response, jsonify
 app = Flask(__name__)
 
 # Paste a NEW Discord webhook here. Regenerate the old one if it was shared.
-DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1585094086795329677/8UQwFEJ05hjGDRsmHsZsPGyLNzzbTIQ6xSp4ntyIiWXdZdNilq0s__jT9g3HJZNaSMCd"
+DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1585116102759940267/qGM3AjkuYx0cTQlJX-HaHo53rVDxGPXt8-8A5aXM1Ws1m6V0wsurHncjGZpXL2RfBuu5"
 
 # Prevent repeated Discord messages from rapid refreshes.
 NOTIFICATION_COOLDOWN_SECONDS = 5
