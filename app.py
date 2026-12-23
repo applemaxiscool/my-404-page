@@ -147,8 +147,8 @@ def send_notification():
         )
 
         if response.status_code == 429:
-            print("Discord rate limit reached. Notification skipped.")
-            return
+    print("DISCORD RATE LIMIT DETAILS:", response.text)
+    return
 
         response.raise_for_status()
 
